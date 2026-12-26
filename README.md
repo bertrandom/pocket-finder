@@ -9,6 +9,10 @@ parts of the FAT32 file system it needs.
 
     ./scripts/build-app.sh          # builds "build/Pocket Finder.app"
 
+To publish a release, push a version tag. GitHub Actions builds the app and attaches it as a zip:
+
+    git tag v1.0.0 && git push upstream v1.0.0
+
 - The window shows a Mac folder on the left and the card on the right. Copy the selection across with the
   arrow buttons (Command-Option-Right / Left), or drag it. Pick the Mac folder from the menu above its list.
 - The Mac side can't delete, rename or move files; use Finder for that.
