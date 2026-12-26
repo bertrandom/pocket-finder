@@ -16,12 +16,16 @@ To publish a release, push a version tag. GitHub Actions builds the app and atta
 - The window shows a Mac folder on the left and the card on the right. Copy the selection across with the
   arrow buttons (Command-Option-Right / Left), or drag it. Pick the Mac folder from the menu above its list.
 - The Mac side can't delete, rename or move files; use Finder for that.
+- When files already exist, Replace Changed Only skips those whose size and date match. That's a guess: being
+  certain means reading the whole file, which takes as long as copying it. The Pocket updates the
+  date of a save when it changes, so this works for `Saves` and `Memories`. Files in any other folder chosen
+  for backup always count as changed, because that hasn't been checked for them.
 - Add files with Command-V after copying them in Finder, by dragging, or with File > Add Files.
 - Command-C fetches the selected items from the card into a temporary folder, then Command-V pastes
   them in Finder. The status bar says when they're ready.
 - Back Up Saves (Command-B) copies `Saves` and `Memories` into a new dated folder on the Mac. Choose the
-  destination and the card folders in Settings. It always reads every file, because a changed save
-  keeps its size and may keep its date.
+  destination and the card folders in Settings. It always reads every file and
+  doesn't rely on dates.
 - While the app is running it stops macOS trying to mount the Pocket.
 - Data is written before the directory entry that points to it, so a pulled cable costs at most
   the file being copied. If a rename is cut off, both names can remain and share the same data:

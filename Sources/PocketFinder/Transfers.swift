@@ -88,20 +88,47 @@ final class Transfer: ObservableObject, @unchecked Sendable {
     }
 }
 
-enum ConflictPolicy { case replace, skip }
+enum ConflictPolicy {
+    case replace, replaceChanged, skip
+
+    func copies(exists: Bool, unchanged: Bool) -> Bool {
+        !exists || self == .replace || (self == .replaceChanged && !unchanged)
+    }
+}
+
+struct Conflict { let name: String; let unchanged: Bool }
+
+/// Guesses whether two files are the same without reading them, which would take as long as copying.
+enum Unchanged {
+    /// `cardPath` is the file's path on the card, from the top.
+    static func check(cardPath: [String], sizes: (Int64, Int64), dates: (Date?, Date?)) -> Bool {
+        guard sizes.0 == sizes.1, let a = dates.0, let b = dates.1 else { return false }
+        let top = cardPath.first.map(FatName.key), gap = abs(a.timeIntervalSince(b))
+        func isTop(_ name: String) -> Bool { FatName.key(name) == top }
+        // These can keep their size when they change, so only the date gives them away. The Pocket updates it.
+        if isTop("Saves") || isTop("Memories") { return gap <= 2 }
+        // Not known for whatever else is worth backing up.
+        if BackupSettings.items.contains(where: isTop) { return false }
+        // FAT rounds to 2 seconds, and its local times are ambiguous for an hour when clocks go back.
+        return gap <= 2 || abs(gap - 3600) <= 2
+    }
+}
 
 // MARK: Mac → card
 
 struct UploadPlan {
-    struct Item { let source: URL; let path: [String]; let isDirectory: Bool; let size: Int64; let modified: Date; let exists: Bool }
+    struct Item { let source: URL; let path: [String]; let isDirectory: Bool; let size: Int64; let modified: Date; let exists: Bool; let unchanged: Bool }
     var items: [Item] = []
-    var conflicts: [String] { items.filter { $0.exists && !$0.isDirectory }.map { $0.path.joined(separator: "/") } }
+    var conflicts: [Conflict] {
+        items.filter { $0.exists && !$0.isDirectory }.map { Conflict(name: $0.path.joined(separator: "/"), unchanged: $0.unchanged) }
+    }
 
     static func isJunk(_ name: String) -> Bool {
         name.hasPrefix("._") || [".DS_Store", ".fseventsd", ".Spotlight-V100", ".Trashes", ".TemporaryItems"].contains(name)
     }
 
-    init(sources: [URL], volume: FatVolume, into dir: UInt32, transfer: Transfer) throws {
+    /// `cardPath` is where `dir` is on the card.
+    init(sources: [URL], volume: FatVolume, into dir: UInt32, cardPath: [String], transfer: Transfer) throws {
         var seen: Set<String> = []
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
         // `parent` is nil below folders that don't exist on the card yet.
@@ -122,7 +149,10 @@ struct UploadPlan {
             let size = isDirectory ? 0 : Int64(info.fileSize ?? 0)
             if size > 0xFFFF_FFFF { throw FatError.tooLarge(name) }
             items.append(Item(source: url, path: path, isDirectory: isDirectory, size: size,
-                              modified: info.contentModificationDate ?? Date(), exists: old != nil))
+                              modified: info.contentModificationDate ?? Date(), exists: old != nil,
+                              unchanged: old.map {
+                                  Unchanged.check(cardPath: cardPath + path, sizes: (size, $0.size), dates: (info.contentModificationDate, $0.modified))
+                              } ?? false))
             if isDirectory {
                 for child in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: Array(keys))
                     .sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
@@ -134,7 +164,7 @@ struct UploadPlan {
     }
 
     func run(on volume: FatVolume, into dir: UInt32, policy: ConflictPolicy, transfer: Transfer) throws {
-        let work = items.filter { $0.isDirectory || !$0.exists || policy == .replace }
+        let work = items.filter { $0.isDirectory || policy.copies(exists: $0.exists, unchanged: $0.unchanged) }
         let total = work.reduce(0) { $0 + $1.size }
         // The recorded free space is only trustworthy if the card was cleanly unmounted.
         if !volume.wasDirty, let free = volume.freeSpace, total > free { throw FatError.noSpace(needed: total, free: free) }
@@ -166,30 +196,39 @@ struct UploadPlan {
 // MARK: Card → Mac
 
 struct DownloadPlan {
-    struct Item { let name: String; let dir: UInt32; let target: URL; let isDirectory: Bool; let size: Int64; let modified: Date?; let exists: Bool }
+    struct Item { let name: String; let dir: UInt32; let target: URL; let isDirectory: Bool; let size: Int64; let modified: Date?; let exists: Bool; let unchanged: Bool }
     var items: [Item] = []
-    var conflicts: [String] { items.filter { $0.exists && !$0.isDirectory }.map(\.target.lastPathComponent) }
+    var conflicts: [Conflict] {
+        items.filter { $0.exists && !$0.isDirectory }.map { Conflict(name: $0.target.lastPathComponent, unchanged: $0.unchanged) }
+    }
 
-    /// `targets` pairs each entry of `dir` with where it should end up.
-    init(targets: [(Entry, URL)], in dir: UInt32, volume: FatVolume, transfer: Transfer) throws {
+    /// `targets` pairs each entry of `dir` with where it should end up. `cardPath` is where `dir` is on the card.
+    init(targets: [(Entry, URL)], in dir: UInt32, cardPath: [String] = [], volume: FatVolume, transfer: Transfer) throws {
         var visited: Set<UInt32> = []
-        func add(_ e: Entry, _ dir: UInt32, _ target: URL) throws {
+        func add(_ e: Entry, _ dir: UInt32, _ parent: [String], _ target: URL) throws {
             try transfer.check()
             var isDir: ObjCBool = false
             let exists = FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir)
             if exists, isDir.boolValue != e.isDirectory {
                 throw Failure("“\(target.lastPathComponent)” already exists there and isn't the same kind of item.")
             }
+            let path = parent + [e.name]
+            var unchanged = false
+            // A fresh URL, because a URL caches what it has already looked up.
+            if exists, !e.isDirectory,
+               let info = try? URL(fileURLWithPath: target.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) {
+                unchanged = Unchanged.check(cardPath: path, sizes: (e.size, Int64(info.fileSize ?? -1)), dates: (e.modified, info.contentModificationDate))
+            }
             items.append(Item(name: e.name, dir: dir, target: target, isDirectory: e.isDirectory,
-                              size: e.isDirectory ? 0 : e.size, modified: e.modified, exists: exists))
+                              size: e.isDirectory ? 0 : e.size, modified: e.modified, exists: exists, unchanged: unchanged))
             if e.isDirectory {
                 guard visited.insert(e.cluster).inserted else { throw FatError.corrupt("folders form a loop.") }
                 for child in try volume.list(e.cluster) where !UploadPlan.isJunk(child.name) {
-                    try add(child, e.cluster, target.appendingPathComponent(try Self.localName(child.name)))
+                    try add(child, e.cluster, path, target.appendingPathComponent(try Self.localName(child.name)))
                 }
             }
         }
-        for (e, target) in targets { try add(e, dir, target) }
+        for (e, target) in targets { try add(e, dir, cardPath, target) }
     }
 
     /// Names come from the card, so don't let a damaged one point outside the destination.
@@ -200,7 +239,7 @@ struct DownloadPlan {
     }
 
     func run(on volume: FatVolume, policy: ConflictPolicy, transfer: Transfer) throws {
-        let work = items.filter { $0.isDirectory || !$0.exists || policy == .replace }
+        let work = items.filter { $0.isDirectory || policy.copies(exists: $0.exists, unchanged: $0.unchanged) }
         transfer.begin(total: work.reduce(0) { $0 + $1.size })
         for item in work {
             try transfer.check()

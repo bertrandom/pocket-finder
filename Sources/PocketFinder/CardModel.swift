@@ -36,6 +36,8 @@ final class CardModel: ObservableObject {
     var isTransferring: Bool { transfer != nil }
     var visibleEntries: [Entry] { showHidden ? entries : entries.filter { !$0.isHidden } }
     var selectedEntries: [Entry] { visibleEntries.filter { selection.contains($0.name) } }
+    /// The open folder's path on the card, without the card's own name.
+    private var cardPath: [String] { path.dropFirst().map(\.name) }
     private var current: UInt32 { path.last?.cluster ?? 0 }
 
     // MARK: Connecting
@@ -146,13 +148,15 @@ final class CardModel: ObservableObject {
     }
 
     func upload(_ urls: [URL], into folder: Entry? = nil) {
+        let cardPath = cardPath + (folder.map { [$0.name] } ?? [])
         change { [self] session, here in
             let dir = folder?.cluster ?? here
             let t = Transfer(title: "Copying to card")
             transfer = t
-            let plan = try await session.run { try UploadPlan(sources: urls, volume: $0, into: dir, transfer: t) }
+            let plan = try await session.run { try UploadPlan(sources: urls, volume: $0, into: dir, cardPath: cardPath, transfer: t) }
             guard let policy = askAbout(plan.conflicts, place: "on the card") else { return }
             try await session.change { try plan.run(on: $0, into: dir, policy: policy, transfer: t) }
+            noteUnchanged(plan.conflicts, policy)
         }
     }
 
@@ -215,11 +219,12 @@ final class CardModel: ObservableObject {
 
     private func copyOut(_ targets: [(Entry, URL)], from dir: UInt32, _ session: CardSession,
                          title: String = "Copying to Mac") async throws {
-        let t = Transfer(title: title)
+        let t = Transfer(title: title), cardPath = cardPath
         transfer = t
-        let plan = try await session.run { try DownloadPlan(targets: targets, in: dir, volume: $0, transfer: t) }
+        let plan = try await session.run { try DownloadPlan(targets: targets, in: dir, cardPath: cardPath, volume: $0, transfer: t) }
         guard let policy = askAbout(plan.conflicts, place: "in the destination") else { throw FatError.cancelled }
         try await session.run { try plan.run(on: $0, policy: policy, transfer: t) }
+        noteUnchanged(plan.conflicts, policy)
     }
 
     func cancelTransfers() {
@@ -264,23 +269,36 @@ final class CardModel: ObservableObject {
         }
     }
 
+    private func noteUnchanged(_ conflicts: [Conflict], _ policy: ConflictPolicy) {
+        guard policy == .replaceChanged else { return }
+        let n = conflicts.filter(\.unchanged).count
+        notice = "Left \(n) unchanged file\(n == 1 ? "" : "s") alone"
+    }
+
     /// nil means the user backed out.
-    private func askAbout(_ conflicts: [String], place: String) -> ConflictPolicy? {
+    private func askAbout(_ conflicts: [Conflict], place: String) -> ConflictPolicy? {
         guard !conflicts.isEmpty else { return .replace }
+        let total = conflicts.count, changed = conflicts.filter { !$0.unchanged }, same = total - changed.count
+        let mixed = same > 0 && !changed.isEmpty
+        func list(_ c: [Conflict]) -> String { c.prefix(6).map(\.name).joined(separator: "\n") + (c.count > 6 ? "\n…" : "") }
         let a = NSAlert()
-        a.messageText = conflicts.count == 1
-            ? "“\(conflicts[0])” already exists \(place)."
-            : "\(conflicts.count) files already exist \(place)."
-        if conflicts.count > 1 {
-            a.informativeText = conflicts.prefix(6).joined(separator: "\n") + (conflicts.count > 6 ? "\n…" : "")
+        if total == 1 {
+            a.messageText = "“\(conflicts[0].name)” already exists \(place)."
+            if same == 1 { a.informativeText = "It looks unchanged: the size and date match." }
+        } else {
+            a.messageText = "\(total) files already exist \(place)."
+            a.informativeText = mixed ? "\(same) look unchanged: their size and date match.\n\nChanged:\n" + list(changed)
+                : (same > 0 ? "They all look unchanged: their size and date match.\n\n" : "") + list(conflicts)
         }
-        a.addButton(withTitle: conflicts.count == 1 ? "Replace" : "Replace All")
-        a.addButton(withTitle: conflicts.count == 1 ? "Skip" : "Skip Existing")
-        a.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        switch a.runModal() {
-        case .alertFirstButtonReturn: return .replace
-        case .alertSecondButtonReturn: return .skip
-        default: return nil
-        }
+        var choices: [ConflictPolicy?] = []
+        func add(_ title: String, _ policy: ConflictPolicy?) { a.addButton(withTitle: title); choices.append(policy) }
+        // When they're all the same or all different, this would only repeat one of the others.
+        if mixed { add("Replace Changed Only", .replaceChanged) }
+        add(total == 1 ? "Replace" : "Replace All", .replace)
+        add(total == 1 ? "Skip" : "Skip Existing", .skip)
+        add("Cancel", nil)
+        a.buttons.last!.keyEquivalent = "\u{1b}"
+        let i = a.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        return choices.indices.contains(i) ? choices[i] : nil
     }
 }

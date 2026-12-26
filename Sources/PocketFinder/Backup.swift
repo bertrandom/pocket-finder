@@ -29,8 +29,8 @@ enum BackupSettings {
     }
 }
 
-/// One dated backup. Always reads every file: saves keep the same size when they change, and
-/// it isn't known whether the Pocket updates their dates, so nothing is assumed to be unchanged.
+/// One dated backup. Always reads every file instead of trusting dates: this is the safety net,
+/// and saves are small.
 struct Backup {
     let files: Int
     let missing: [String]
